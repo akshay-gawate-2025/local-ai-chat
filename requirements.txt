@@ -1,0 +1,4 @@
+google-antigravity
+pywin32; sys_platform == "win32"
+edge-tts
+pyspellchecker>=0.8.2,<1.0
