@@ -211,6 +211,8 @@ jq -s 'map(select(.event=="request")) | group_by(.model)[] | {model: .[0].model,
 
 Set `LOCAL_AI_CHAT_LOG_LEVEL` (`DEBUG`, `INFO` by default, `WARNING`, `ERROR`) to change verbosity, and `LOCAL_AI_CHAT_LOG_DIR` to write the files elsewhere. `DEBUG` also turns on debug output from third-party libraries, which can include message text.
 
+See [OBSERVABILITY.md](OBSERVABILITY.md) for the design, what was left out, and the improvement plan.
+
 ## Chat history
 
 Chats are saved under `%LOCALAPPDATA%\LocalAIChat\chats.json` on Windows and `~/Library/Application Support/LocalAIChat/chats.json` on macOS. They stay on this device and can be reopened from the Recents list. Use the × on a recent chat to delete it after confirmation.
@@ -227,6 +229,7 @@ The Ollama HTTP client and chat-history store are separate from the desktop UI a
 - `run_local_agent.py` — small agent example
 - `requirements.txt` — Python dependencies
 - `app_logging.py` — log files, request metrics and uncaught-exception capture
+- `OBSERVABILITY.md` — logging design, what was left out, improvement plan
 - `platform_support.py` — Windows/macOS differences: data folder, Ollama lookup, sounds, voices, memory, fonts
 - `flat_button.py` — themed button used on macOS, where `tk.Button` ignores custom colours
 - `setup_mac.sh`, `run_mac.sh`, `Local AI Chat.command` — macOS setup and launchers
