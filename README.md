@@ -1,8 +1,14 @@
 # Local AI Chat
 
+<p align="center">
+  <img src="app_logo.png" alt="Local AI Chat logo" width="112">
+</p>
+
 Version **0.0.1** · [MIT License](./LICENSE)
 
 A desktop chat app for running an AI agent against a local Ollama server. It uses a dark graphite-and-gold theme, saves conversations on this device, and makes the selected workspace available to the agent.
+
+![Local AI Chat showing the main chat window](assets/app_screenshot.png)
 
 ## Requirements
 
