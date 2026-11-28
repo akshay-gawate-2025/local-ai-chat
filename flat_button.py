@@ -74,10 +74,7 @@ class FlatButton(tk.Label):
         highlighted = self._hover or self._pressed
         bg = self._active_bg if highlighted and self._active_bg else self._normal_bg
         fg = self._active_fg if highlighted and self._active_fg else self._normal_fg
-        try:
-            super().configure(bg=bg, fg=fg)
-        except tk.TclError:
-            pass
+        super().configure(bg=bg, fg=fg)
 
     def _on_enter(self, _event):
         self._hover = True

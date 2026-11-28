@@ -35,7 +35,7 @@ A desktop chat app for running an AI agent against a local Ollama server. It use
 | Online spoken replies (Edge TTS) | Yes | Yes |
 | **Dictate** button | Windows speech recognition | Hidden. Use macOS Dictation (press **Fn** twice) in the composer. |
 | **Voice chat** (Wispr Flow) | Yes | Yes |
-| RAM estimate | System RAM plus NVIDIA VRAM | Unified memory (reclaimable RAM) |
+| RAM estimate | Available RAM plus NVIDIA VRAM | Total unified memory (macOS does not report available RAM this way) |
 | Single-file executable | `build_windows.bat` | Not provided; run from source |
 
 ## Setup on Windows
@@ -128,14 +128,14 @@ Apple silicon shares one pool of memory between the CPU and GPU, so the model pl
 | 32 GB | up to about 14B-32B parameters |
 | 64 GB and up | 32B-70B parameters |
 
-The **NUM_CTX** slider raises memory use quickly. On macOS the estimate is compared with the GPU-usable share of unified memory (about two thirds of RAM up to 32 GB, three quarters above; `sudo sysctl iogpu.wired_limit_mb=<MB>` raises it), and turns red when the model plus context exceeds it. Lower `NUM_CTX` first if responses become slow.
+The **NUM_CTX** slider raises memory use quickly; the app's RAM estimate turns red when the model plus context exceeds available memory. macOS only exposes total unified memory, and part of it is reserved for the system and the GPU limit, so treat the estimate as an upper bound. Lower `NUM_CTX` first if responses become slow.
 
 ## macOS user guide
 
 Layout: the left sidebar holds **New chat**, your **Recents**, and the **Workspace** folder. The main area holds the conversation and the composer. The model controls sit at the top.
 
-1. **Pick a workspace.** The default is `~/LocalAIChatWorkspace`, created on first start. Click **Change** under **WORKSPACE** to choose another folder. The agent can read and write inside it and, because tool permissions are set to allow-all, can run commands there without asking. Use a dedicated or throwaway folder, not your home directory or a repository you cannot afford to modify. The app asks for confirmation if you choose its own folder.
-2. **Pick a model.** If the built-in default model is not installed, the app selects the smallest installed chat model and skips OCR, vision and embedding models. Open the model menu at the top to change it. Models installed in Ollama are listed with their format, context window and size. Press **↻** to refresh the list after pulling a new model.
+1. **Pick a workspace.** The default is `~/LocalAIChatWorkspace`, created on first start. Click **Change** under **WORKSPACE** to choose another folder. The agent can read and write inside it and, because tool permissions are set to allow-all, can run commands there without asking. Use a dedicated or throwaway folder, not your home directory or a repository you cannot afford to modify.
+2. **Pick a model.** If the built-in default model is not installed, the app selects the first installed model, so choose the model you want from the menu at the top. Models installed in Ollama are listed with their format, context window and size. Press **↻** to refresh the list after pulling a new model.
 3. **Set the context window.** Drag **NUM_CTX** (4K to 128K in 4K steps). Requests are capped at the model's native maximum. Click **Load** to load the model into memory and keep it ready for ten minutes.
 4. **Chat.** Type in the composer and press **Return** to send, or **Shift+Return** for a new line. Press **Stop** while a reply is streaming to cancel it. The starter cards on the empty screen send their prompt immediately when clicked.
 5. **Attach files.** **Attach file** adds text and source-code files up to 250 KB. **Emoji** opens an emoji picker.
@@ -185,49 +185,31 @@ The composer checks spelling locally and underlines likely misspellings. Right-c
 
 Choose an installed offline voice (Windows voices, or macOS `say` voices) to keep spoken replies local. Aria, Guy, Sonia, and Neerja are available through Edge TTS. Those online voices send reply text to Edge TTS for synthesis. Use **Speak replies** for automatic playback or the speaker icon on an individual response.
 
-Only the most recent turns are replayed to the model (each clipped to 4,000 characters, 16,000 in total). A reply that leaks the agent prompt or runs away with repeated text is marked and replaced by a short placeholder in later requests so it cannot poison the conversation.
+Only the most recent turns are replayed to the model (each clipped to 4,000 characters, 16,000 in total).
 
 Use **Summary** to ask the selected local model for a compact Markdown handoff and save it alongside an HTML reading copy. Markdown is the recommended file to feed back to an AI model because it uses less formatting markup and fewer tokens.
 
 ## Logging and monitoring
 
-The app records what it does so problems and slowdowns can be diagnosed. Everything stays on your device. Prompts, replies, file contents and file paths are never written; events hold only counts, lengths, durations, model names and error types.
+Logs stay on your device. The app does not log prompts, replies or file contents; the metrics file holds only counts, lengths, durations and model names.
 
 | File | Contents |
 |---|---|
-| `app.log` | Human-readable log with tracebacks. Rotates at 5 MB, 5 files kept. |
-| `events.jsonl` | One JSON event per line for usage and performance. Rotates the same way. |
-| `crash.log` | Python fatal-error traces from all threads. |
+| `app.log` | Log with tracebacks, including uncaught exceptions from any thread. Rotates at 5 MB, 5 files kept. |
+| `events.jsonl` | One JSON `request` event per chat request. Same rotation. |
+| `crash.log` | Python fatal-error traces. |
 | `stderr.log` | Console output when started from `Local AI Chat.command` (macOS). |
 
 Location: `~/Library/Logs/LocalAIChat/` on macOS, `%LOCALAPPDATA%\LocalAIChat\logs\` on Windows.
 
+Each `request` event records the model, `num_ctx`, characters of history sent, whether web search was on, the outcome (`ok`, `cancelled` or `error`), the time to prepare the model variant (`variant_create_s`), time to first token (`ttft_s`), total time and reply length. Query it with `jq`:
+
 ```bash
-tail -f ~/Library/Logs/LocalAIChat/app.log     # follow the log live (macOS)
-python log_report.py                           # summary of the last 24 hours
-python log_report.py --since 7d                # 30m, 12h, 7d or all
-python log_report.py --json                    # machine-readable output
+tail -f ~/Library/Logs/LocalAIChat/app.log
+jq -s 'map(select(.event=="request")) | group_by(.model)[] | {model: .[0].model, n: length, avg_ttft: (map(.ttft_s // 0) | add / length)}' ~/Library/Logs/LocalAIChat/events.jsonl
 ```
 
-What is recorded:
-
-- **Requests:** model, `num_ctx`, history size, time to create the context variant, time to first token, total time, characters per second, outcome (`ok`, `cancelled`, `error`) and error type.
-- **Reply quality signals:** whether the reply leaked the agent's system prompt, whether it was runaway or repetitive, and whether the agent's workspace was the app's own folder.
-- **Ollama:** every API call with duration and failures, which models are resident in memory, and the share running on the GPU.
-- **Performance:** a one-minute heartbeat with app memory, free system memory and the worst UI freeze, plus a `ui_stall` event whenever the interface freezes for more than half a second.
-- **Usage:** model changes, new chats, web-search toggles, attachments by file type, summaries, speech playback and model loads.
-- **Failures:** unhandled exceptions in any thread, Tk callback errors and history save errors.
-
-Settings (environment variables):
-
-| Variable | Effect |
-|---|---|
-| `LOCAL_AI_CHAT_LOG_LEVEL` | `DEBUG`, `INFO` (default), `WARNING` or `ERROR` |
-| `LOCAL_AI_CHAT_LOG_CONSOLE=1` | Also print the log to the terminal |
-| `LOCAL_AI_CHAT_LOG_DIR` | Write logs somewhere else |
-| `LOCAL_AI_CHAT_TELEMETRY=0` | Stop writing `events.jsonl` |
-
-To report a problem, run `python log_report.py --since 1h` and attach the output plus the end of `app.log`; both exclude your conversations.
+Set `LOCAL_AI_CHAT_LOG_LEVEL` (`DEBUG`, `INFO` by default, `WARNING`, `ERROR`) to change verbosity, and `LOCAL_AI_CHAT_LOG_DIR` to write the files elsewhere. `DEBUG` also turns on debug output from third-party libraries, which can include message text.
 
 ## Chat history
 
@@ -244,8 +226,7 @@ The Ollama HTTP client and chat-history store are separate from the desktop UI a
 - `local_chat.py` — command-line agent
 - `run_local_agent.py` — small agent example
 - `requirements.txt` — Python dependencies
-- `app_logging.py` — log files, structured events, crash capture and reply-quality signals
-- `log_report.py` — usage and performance summary from `events.jsonl`
+- `app_logging.py` — log files, request metrics and uncaught-exception capture
 - `platform_support.py` — Windows/macOS differences: data folder, Ollama lookup, sounds, voices, memory, fonts
 - `flat_button.py` — themed button used on macOS, where `tk.Button` ignores custom colours
 - `setup_mac.sh`, `run_mac.sh`, `Local AI Chat.command` — macOS setup and launchers
