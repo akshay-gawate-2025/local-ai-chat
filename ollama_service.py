@@ -69,13 +69,18 @@ class OllamaClient:
         )
         return self._opener(request, timeout=timeout)
 
-    def _request_json(self, endpoint, payload=None, method=None, timeout=30):
+    def _request_json(
+        self, endpoint, payload=None, method=None, timeout=30, allow_empty=False
+    ):
         started = time.monotonic()
         http_method = method or ("POST" if payload is not None else "GET")
         quiet = endpoint == "/api/ps"
         try:
             with self._request(endpoint, payload, method, timeout) as response:
-                result = json.loads(response.read().decode("utf-8"))
+                body = response.read().decode("utf-8")
+                # Some endpoints (for example DELETE /api/delete) reply with an
+                # empty body on success.
+                result = {} if allow_empty and not body.strip() else json.loads(body)
         except Exception as error:
             log.warning("Ollama %s %s failed: %s: %s", http_method, endpoint, type(error).__name__, error)
             log_event(
@@ -271,12 +276,29 @@ class OllamaClient:
             raise RuntimeError("Ollama could not apply the selected context window.")
         return variant
 
+    def unload_model(self, model_name):
+        """Ask Ollama to drop a model from memory now (``keep_alive`` 0)."""
+        self._request_json(
+            "/api/generate",
+            {"model": model_name, "prompt": "", "stream": False, "keep_alive": 0},
+            method="POST",
+            timeout=15,
+        )
+
     def delete_context_variant(self, variant):
+        # Unload first: once the model is deleted Ollama can no longer find it
+        # by name, so the loaded copy would stay in memory until keep_alive
+        # expires.
+        try:
+            self.unload_model(variant)
+        except Exception as error:
+            log.warning("Could not unload temporary variant %s: %s", variant, error)
         self._request_json(
             "/api/delete",
             {"model": variant},
             method="DELETE",
             timeout=15,
+            allow_empty=True,
         )
 
     def load_model(self, model_name, context_tokens):

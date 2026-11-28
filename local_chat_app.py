@@ -95,6 +95,38 @@ RECOMMENDED_OLLAMA_MODELS = (
 _GPU_MEMORY_CACHE = {"checked_at": 0.0, "status": None}
 _MEMORY_CACHE = {"checked_at": -10.0, "status": {"total": None, "available": None}}
 _MAC_SLIDER_TICK_INTERVAL = 0.08
+MAX_PRIOR_TURN_CHARS = 4000
+MAX_PRIOR_TRANSCRIPT_CHARS = 16000
+# Models that cannot hold a text conversation (OCR, vision-only, embeddings).
+_NON_CHAT_MARKERS = (
+    "ocr", "embed", "rerank", "whisper", "clip", "-vl", "vision", "llava",
+)
+
+
+def choose_default_model(models, metadata=None, preferred=None):
+    """Pick the model to select when the preferred one is not installed.
+
+    Skips OCR, vision and embedding models, then prefers the smallest chat
+    model so the first reply is quick; falls back to the first model listed.
+    """
+    metadata = metadata or {}
+    preferred = preferred or DEFAULT_MODEL
+    if preferred in models:
+        return preferred
+    chat = [
+        name for name in models
+        if not any(marker in name.lower() for marker in _NON_CHAT_MARKERS)
+    ]
+    pool = chat or list(models)
+    sized = [name for name in pool if (metadata.get(name) or {}).get("size_bytes")]
+    if sized:
+        return min(sized, key=lambda name: metadata[name]["size_bytes"])
+    return pool[0]
+
+
+def _clip_text(text, limit):
+    text = str(text)
+    return text if len(text) <= limit else text[:limit].rstrip() + "… [truncated]"
 # Tk reports the secondary (right) mouse button as Button-2 on macOS.
 CONTEXT_MENU_SEQUENCES = (
     ("<Button-2>", "<Control-Button-1>") if IS_MACOS else ("<Button-3>",)
@@ -276,7 +308,14 @@ def get_system_memory_status():
     if IS_MACOS:
         now = time.monotonic()
         if now - _MEMORY_CACHE["checked_at"] >= 2:
-            _MEMORY_CACHE["status"] = platform_support.macos_memory_status()
+            status = platform_support.macos_memory_status()
+            # Apple silicon shares one memory pool; only part of it is usable
+            # by the GPU, so report that budget rather than free pages.
+            budget = platform_support.macos_gpu_budget_bytes(status.get("total"))
+            if budget:
+                status["available"] = budget
+                status["label"] = "GPU-usable memory"
+            _MEMORY_CACHE["status"] = status
             _MEMORY_CACHE["checked_at"] = now
         return dict(_MEMORY_CACHE["status"])
     if os.name == "nt":
@@ -714,7 +753,12 @@ class LocalChatApp:
         self.root.minsize(1024, 660)
         self.root.configure(bg=COLORS["window"])
 
-        self.workspace = os.getcwd()
+        self.workspace = str(platform_support.default_workspace())
+        try:
+            Path(self.workspace).mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            log.warning("Could not create the default workspace: %s", error)
+            self.workspace = str(Path.home())
         self.models = [DEFAULT_MODEL]
         self.model_metadata = {}
         self.model_context_checked = set()
@@ -2404,7 +2448,14 @@ class LocalChatApp:
         history_saved = self._register_current_chat()
 
         history = [
-            {"role": message["role"], "content": message["content"]}
+            {
+                "role": message["role"],
+                "content": (
+                    "[An earlier reply was omitted because it was malformed.]"
+                    if message.get("flagged")
+                    else message["content"]
+                ),
+            }
             for message in self.current_chat["messages"]
             if message.get("role") in {"user", "assistant"}
         ]
@@ -2477,9 +2528,15 @@ class LocalChatApp:
             prompt = latest
         else:
             transcript = []
-            for turn in earlier_turns[-24:]:
+            budget = MAX_PRIOR_TRANSCRIPT_CHARS
+            for turn in reversed(earlier_turns[-24:]):
                 speaker = "User" if turn["role"] == "user" else "Assistant"
-                transcript.append(f"{speaker}: {turn['content']}")
+                entry = f"{speaker}: {_clip_text(turn['content'], MAX_PRIOR_TURN_CHARS)}"
+                if transcript and len(entry) > budget:
+                    break
+                transcript.append(entry)
+                budget -= len(entry)
+            transcript.reverse()
             prompt = (
                 "Continue this conversation. Use the prior turns for context, then answer "
                 "the latest user request.\n\n"
@@ -3066,6 +3123,13 @@ class LocalChatApp:
         )
         if content:
             self.response_record["content"] = content
+            quality = OutputQuality()
+            quality.feed(content + "\n")
+            signals = quality.summary()
+            if signals["prompt_leak"] or signals["runaway"]:
+                reason = "prompt_leak" if signals["prompt_leak"] else "runaway"
+                self.response_record["flagged"] = reason
+                log.warning("Reply flagged as %s and excluded from later context", reason)
         elif was_stopped:
             self.current_chat["messages"].remove(self.response_record)
             self.response_widget["row"].destroy()
@@ -3146,11 +3210,11 @@ class LocalChatApp:
         picker_width = min(48, max(39, max(map(len, self.models)) + 1))
         self.model_box.configure(values=self.models, width=picker_width)
         if self.model_var.get() not in self.models:
-            chosen = DEFAULT_MODEL if DEFAULT_MODEL in self.models else self.models[0]
+            chosen = choose_default_model(self.models, self.model_metadata)
             if chosen != DEFAULT_MODEL:
                 log.warning(
-                    "Default model %s is not installed; falling back to %s "
-                    "(first alphabetically, not chosen for chat suitability)",
+                    "Default model %s is not installed; selected %s "
+                    "(smallest installed chat model)",
                     DEFAULT_MODEL,
                     chosen,
                 )
@@ -3270,7 +3334,9 @@ class LocalChatApp:
         cache_bytes_per_token = metadata.get("kv_cache_bytes_per_token")
         memory = get_system_memory_status()
         ram_available = memory.get("available") or memory.get("total")
-        ram_name = "RAM available" if memory.get("available") else "total RAM"
+        ram_name = memory.get("label") or (
+            "RAM" if memory.get("available") else "total RAM"
+        )
         gpu_memory = get_nvidia_gpu_memory_status()
         gpu_available = gpu_memory.get("free") if gpu_memory else None
         available_capacity = (ram_available or 0) + (gpu_available or 0)
@@ -4052,6 +4118,16 @@ class LocalChatApp:
 
     def _pick_workspace(self):
         chosen = filedialog.askdirectory(initialdir=self.workspace, parent=self.root)
+        if chosen and self._workspace_is_app_dir(chosen):
+            if not messagebox.askyesno(
+                "Use the app's own folder?",
+                "This is the folder Local AI Chat runs from. The agent can read, "
+                "change and run commands in it, including the app's source files.\n\n"
+                "Use it anyway?",
+                default=messagebox.NO,
+                parent=self.root,
+            ):
+                return
         if chosen:
             log_event(
                 "ui_action",

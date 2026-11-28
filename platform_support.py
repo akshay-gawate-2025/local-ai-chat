@@ -166,6 +166,38 @@ def find_ollama_executable() -> str | None:
     return next((str(path) for path in candidates if path.is_file()), None)
 
 
+def default_workspace() -> Path:
+    """Folder the agent works in by default: never the app's own source folder."""
+    return Path.home() / "LocalAIChatWorkspace"
+
+
+def macos_gpu_budget_bytes(total: int | None) -> int | None:
+    """Approximate unified memory the GPU may use for a model on Apple silicon.
+
+    macOS caps GPU-wired memory below total RAM. The default is about two
+    thirds of RAM on smaller Macs and three quarters on larger ones; an
+    ``iogpu.wired_limit_mb`` override (0 means "use the default") is honoured.
+    """
+    if not total:
+        return None
+    try:
+        override_mb = int(
+            subprocess.run(
+                ["sysctl", "-n", "iogpu.wired_limit_mb"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            ).stdout.strip()
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        override_mb = 0
+    if override_mb > 0:
+        return min(total, override_mb * 1024 * 1024)
+    fraction = 0.66 if total <= 32 * 1024**3 else 0.75
+    return int(total * fraction)
+
+
 def macos_memory_status() -> dict:
     """Return total and reclaimable RAM in bytes using sysctl and vm_stat."""
     unavailable = {"total": None, "available": None}

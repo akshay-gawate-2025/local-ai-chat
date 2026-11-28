@@ -128,14 +128,14 @@ Apple silicon shares one pool of memory between the CPU and GPU, so the model pl
 | 32 GB | up to about 14B-32B parameters |
 | 64 GB and up | 32B-70B parameters |
 
-The **NUM_CTX** slider raises memory use quickly; the app's RAM estimate turns red when the model plus context exceeds available memory. Lower `NUM_CTX` first if responses become slow.
+The **NUM_CTX** slider raises memory use quickly. On macOS the estimate is compared with the GPU-usable share of unified memory (about two thirds of RAM up to 32 GB, three quarters above; `sudo sysctl iogpu.wired_limit_mb=<MB>` raises it), and turns red when the model plus context exceeds it. Lower `NUM_CTX` first if responses become slow.
 
 ## macOS user guide
 
 Layout: the left sidebar holds **New chat**, your **Recents**, and the **Workspace** folder. The main area holds the conversation and the composer. The model controls sit at the top.
 
-1. **Pick a workspace.** Click **Change** under **WORKSPACE** and choose a folder. The agent can read and write inside it and, because tool permissions are set to allow-all, can run commands there without asking. Use a dedicated or throwaway folder, not your home directory or a repository you cannot afford to modify.
-2. **Pick a model.** Open the model menu at the top. Models installed in Ollama are listed with their format, context window and size. Press **↻** to refresh the list after pulling a new model.
+1. **Pick a workspace.** The default is `~/LocalAIChatWorkspace`, created on first start. Click **Change** under **WORKSPACE** to choose another folder. The agent can read and write inside it and, because tool permissions are set to allow-all, can run commands there without asking. Use a dedicated or throwaway folder, not your home directory or a repository you cannot afford to modify. The app asks for confirmation if you choose its own folder.
+2. **Pick a model.** If the built-in default model is not installed, the app selects the smallest installed chat model and skips OCR, vision and embedding models. Open the model menu at the top to change it. Models installed in Ollama are listed with their format, context window and size. Press **↻** to refresh the list after pulling a new model.
 3. **Set the context window.** Drag **NUM_CTX** (4K to 128K in 4K steps). Requests are capped at the model's native maximum. Click **Load** to load the model into memory and keep it ready for ten minutes.
 4. **Chat.** Type in the composer and press **Return** to send, or **Shift+Return** for a new line. Press **Stop** while a reply is streaming to cancel it. The starter cards on the empty screen send their prompt immediately when clicked.
 5. **Attach files.** **Attach file** adds text and source-code files up to 250 KB. **Emoji** opens an emoji picker.
@@ -184,6 +184,8 @@ The composer checks spelling locally and underlines likely misspellings. Right-c
 **Voice chat** opens Wispr Flow; focus the chat composer and use the shortcut configured in Flow to dictate. On Windows, the app's **Dictate** button uses Windows speech recognition and inserts the transcript directly into the composer. On macOS, use system Dictation (press **Fn** twice) instead.
 
 Choose an installed offline voice (Windows voices, or macOS `say` voices) to keep spoken replies local. Aria, Guy, Sonia, and Neerja are available through Edge TTS. Those online voices send reply text to Edge TTS for synthesis. Use **Speak replies** for automatic playback or the speaker icon on an individual response.
+
+Only the most recent turns are replayed to the model (each clipped to 4,000 characters, 16,000 in total). A reply that leaks the agent prompt or runs away with repeated text is marked and replaced by a short placeholder in later requests so it cannot poison the conversation.
 
 Use **Summary** to ask the selected local model for a compact Markdown handoff and save it alongside an HTML reading copy. Markdown is the recommended file to feed back to an AI model because it uses less formatting markup and fewer tokens.
 

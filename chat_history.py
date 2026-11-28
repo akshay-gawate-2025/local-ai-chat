@@ -63,7 +63,7 @@ class ChatHistoryStore:
                     "role": message["role"],
                     "content": message["content"],
                 }
-                for key in ("display", "model"):
+                for key in ("display", "model", "flagged"):
                     if isinstance(message.get(key), str):
                         clean_message[key] = message[key]
                 messages.append(clean_message)
