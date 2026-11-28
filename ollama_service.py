@@ -2,8 +2,11 @@
 
 import json
 import re
+import time
 import urllib.request
 from typing import Any, Callable, Protocol
+
+from app_logging import log, log_event
 
 
 DEFAULT_OLLAMA_API = "http://localhost:11434"
@@ -67,8 +70,31 @@ class OllamaClient:
         return self._opener(request, timeout=timeout)
 
     def _request_json(self, endpoint, payload=None, method=None, timeout=30):
-        with self._request(endpoint, payload, method, timeout) as response:
-            result = json.loads(response.read().decode("utf-8"))
+        started = time.monotonic()
+        http_method = method or ("POST" if payload is not None else "GET")
+        quiet = endpoint == "/api/ps"
+        try:
+            with self._request(endpoint, payload, method, timeout) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        except Exception as error:
+            log.warning("Ollama %s %s failed: %s: %s", http_method, endpoint, type(error).__name__, error)
+            log_event(
+                "ollama_call",
+                endpoint=endpoint,
+                method=http_method,
+                ok=False,
+                duration_s=time.monotonic() - started,
+                error_type=type(error).__name__,
+            )
+            raise
+        if not quiet:
+            log_event(
+                "ollama_call",
+                endpoint=endpoint,
+                method=http_method,
+                ok=True,
+                duration_s=time.monotonic() - started,
+            )
         if not isinstance(result, dict):
             raise ValueError(f"Ollama returned an invalid response for {endpoint}.")
         if result.get("error"):
@@ -206,6 +232,27 @@ class OllamaClient:
             "configured_context_length": configured_context,
             "kv_cache_bytes_per_token": self._kv_cache_bytes_per_token(model_info),
         }
+
+    def running_models(self):
+        """Return models currently loaded in Ollama (``/api/ps``)."""
+        result = self._request_json("/api/ps", timeout=3)
+        models = []
+        for item in result.get("models") or []:
+            if not isinstance(item, dict):
+                continue
+            size = self._positive_int(item.get("size"))
+            vram = self._positive_int(item.get("size_vram")) or 0
+            models.append(
+                {
+                    "name": item.get("name"),
+                    "size_bytes": size,
+                    "vram_bytes": vram,
+                    "gpu_percent": round(100 * vram / size) if size else None,
+                    "context_length": self._positive_int(item.get("context_length")),
+                    "expires_at": item.get("expires_at"),
+                }
+            )
+        return models
 
     def create_context_variant(self, model_name, context_tokens, request_id):
         variant = f"localai-ui-ctx-{request_id[:12]}"

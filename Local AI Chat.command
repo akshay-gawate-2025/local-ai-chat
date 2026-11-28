@@ -9,5 +9,7 @@ if [ ! -x .venv/bin/python ]; then
     exit 1
 fi
 
-nohup .venv/bin/python local_chat_app.py >/dev/null 2>&1 &
+LOG_DIR="$HOME/Library/Logs/LocalAIChat"
+mkdir -p "$LOG_DIR"
+nohup .venv/bin/python local_chat_app.py >>"$LOG_DIR/stderr.log" 2>&1 &
 disown

@@ -25,7 +25,9 @@ from html.parser import HTMLParser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+import app_logging
 import platform_support
+from app_logging import OutputQuality, log, log_event
 from chat_history import ChatHistoryError, ChatHistoryRepository, ChatHistoryStore
 from ollama_service import OllamaClient, OllamaGateway
 from flat_button import FlatButton
@@ -789,6 +791,7 @@ class LocalChatApp:
                 "The file has been preserved and will not be overwritten.",
                 parent=self.root,
             )
+        self._start_observability()
         threading.Thread(target=self._refresh_models_worker, daemon=True).start()
         threading.Thread(target=self._load_offline_voices_worker, daemon=True).start()
 
@@ -1511,6 +1514,7 @@ class LocalChatApp:
             self.history_store.save(self.chats)
         except OSError as error:
             self.history_save_error = str(error)
+            log.error("Could not save chat history: %s", error)
             self._set_connection_status(
                 f"Could not save chat history: {self.history_save_error}", "red"
             )
@@ -1660,6 +1664,7 @@ class LocalChatApp:
         self._render_current_chat()
 
     def _new_chat(self):
+        log_event("ui_action", action="new_chat", busy=self.busy)
         if self.busy:
             self._set_connection_status("Stop the current response before starting a new chat.", "muted")
             return
@@ -2204,6 +2209,7 @@ class LocalChatApp:
 
     def _toggle_web_search(self):
         enabled = not self.web_search_var.get()
+        log_event("ui_action", action="toggle_web_search", enabled=enabled)
         self.web_search_var.set(enabled)
         self.web_search_button.configure(
             text=f"Web search: {'On' if enabled else 'Off'}",
@@ -2501,6 +2507,137 @@ class LocalChatApp:
             )
         return prompt
 
+    @staticmethod
+    def _workspace_is_app_dir(workspace):
+        try:
+            return Path(workspace).resolve() == Path(__file__).resolve().parent
+        except (OSError, ValueError):
+            return False
+
+    def _log_request_end(
+        self,
+        request_id,
+        stats,
+        outcome,
+        error_type,
+        variant_create_s,
+        variant_delete_s,
+    ):
+        try:
+            now = time.monotonic()
+            total_s = now - stats["started"]
+            first = stats["first_token"]
+            quality = stats["quality"].summary()
+            generation_s = (now - first) if first else None
+            fields = {
+                "request": request_id[:8],
+                "outcome": outcome,
+                "error_type": error_type,
+                "total_s": total_s,
+                "variant_create_s": variant_create_s,
+                "variant_delete_s": variant_delete_s,
+                "ttft_s": (first - stats["started"]) if first else None,
+                "generation_s": generation_s,
+                "chunks": stats["chunks"],
+                "reply_chars": stats["quality"].chars,
+                "chars_per_s": (
+                    stats["quality"].chars / generation_s
+                    if generation_s and generation_s > 0
+                    else None
+                ),
+                **quality,
+            }
+            log_event("request_end", **fields)
+            if quality["prompt_leak"] or quality["runaway"]:
+                log.warning(
+                    "Request %s produced suspicious output: %s",
+                    request_id[:8],
+                    quality,
+                )
+            self._log_ollama_loaded("request_end")
+        except Exception:
+            log.debug("Could not log request end", exc_info=True)
+        finally:
+            getattr(self, "_request_stats", {}).pop(request_id, None)
+
+    def _log_ollama_loaded(self, reason):
+        """Record which models Ollama holds in memory and how much is on GPU."""
+        running = getattr(self.ollama_client, "running_models", None)
+        if running is None:
+            return
+        try:
+            models = [
+                {
+                    "name": item["name"],
+                    "size_gib": round(item["size_bytes"] / 1024**3, 2)
+                    if item.get("size_bytes")
+                    else None,
+                    "gpu_percent": item.get("gpu_percent"),
+                    "context_length": item.get("context_length"),
+                }
+                for item in running()
+            ]
+        except Exception as error:
+            log.debug("Could not read loaded Ollama models: %s", error)
+            return
+        log_event("ollama_loaded", reason=reason, models=models)
+
+    def _start_observability(self):
+        self._request_stats = {}
+        self._stop_observability = threading.Event()
+        self._ui_lag_max = 0.0
+        self._ui_stalls = 0
+        self._ui_lag_expected = time.monotonic() + 0.25
+        snapshot = app_logging.system_snapshot()
+        log_event(
+            "app_start",
+            version=APP_VERSION,
+            chats=len(self.chats),
+            messages=sum(len(chat.get("messages", [])) for chat in self.chats),
+            **snapshot,
+        )
+        log.info("App started: %s", snapshot)
+        self.root.after(250, self._ui_lag_tick)
+        threading.Thread(
+            target=self._heartbeat_worker, name="heartbeat", daemon=True
+        ).start()
+
+    def _ui_lag_tick(self):
+        """Measure how late the Tk event loop runs; late means the UI froze."""
+        try:
+            now = time.monotonic()
+            lag = max(0.0, now - self._ui_lag_expected)
+            self._ui_lag_max = max(self._ui_lag_max, lag)
+            if lag > 0.5:
+                self._ui_stalls += 1
+                log.warning("UI stalled for %.2fs (busy=%s)", lag, self.busy)
+                log_event("ui_stall", lag_s=lag, busy=self.busy)
+            self._ui_lag_expected = time.monotonic() + 0.25
+            self.root.after(250, self._ui_lag_tick)
+        except tk.TclError:
+            pass
+
+    def _heartbeat_worker(self, interval=60):
+        while not self._stop_observability.wait(interval):
+            try:
+                lag_max, stalls = self._ui_lag_max, self._ui_stalls
+                self._ui_lag_max, self._ui_stalls = 0.0, 0
+                log_event(
+                    "heartbeat",
+                    **app_logging.runtime_sample(
+                        {
+                            "busy": self.busy,
+                            "ui_lag_max_s": lag_max,
+                            "ui_stalls": stalls,
+                            "ollama_connected": self.ollama_connected,
+                        }
+                    ),
+                )
+                if self.ollama_connected:
+                    self._log_ollama_loaded("heartbeat")
+            except Exception:
+                log.debug("Heartbeat failed", exc_info=True)
+
     def _run_agent_thread(
         self,
         request_id,
@@ -2513,6 +2650,35 @@ class LocalChatApp:
         web_query="",
     ):
         variant = None
+        outcome = "ok"
+        error_type = None
+        stats = {
+            "started": time.monotonic(),
+            "first_token": None,
+            "chunks": 0,
+            "quality": OutputQuality(),
+        }
+        self.__dict__.setdefault("_request_stats", {})[request_id] = stats
+        history_chars = sum(len(turn.get("content", "")) for turn in history)
+        log_event(
+            "request_start",
+            request=request_id[:8],
+            model=model,
+            num_ctx=context_tokens,
+            history_turns=len(history),
+            history_chars=history_chars,
+            web_search=web_search_enabled,
+            workspace_is_app_dir=self._workspace_is_app_dir(workspace),
+        )
+        if history_chars > 40000:
+            log.warning(
+                "Large conversation history is being replayed: %d chars in %d turns",
+                history_chars,
+                len(history),
+            )
+        self._log_ollama_loaded("request_start")
+        variant_create_s = None
+        variant_delete_s = None
         try:
             web_results = []
             web_error = None
@@ -2520,14 +2686,25 @@ class LocalChatApp:
                 self.ui_queue.put(
                     ("status", request_id, "Searching the web…", "blue")
                 )
+                web_started = time.monotonic()
                 web_results, web_error = search_the_web(web_query)
+                log_event(
+                    "web_search",
+                    ok=not web_error,
+                    results=len(web_results or []),
+                    duration_s=time.monotonic() - web_started,
+                )
                 if cancel_event.is_set():
+                    outcome = "cancelled"
                     self.ui_queue.put(("done", request_id, True))
                     return
+            variant_started = time.monotonic()
             variant = self.ollama_client.create_context_variant(
                 model, context_tokens, request_id
             )
+            variant_create_s = time.monotonic() - variant_started
             if cancel_event.is_set():
+                outcome = "cancelled"
                 self.ui_queue.put(("done", request_id, True))
                 return
             asyncio.run(
@@ -2542,10 +2719,14 @@ class LocalChatApp:
                 )
             )
         except Exception as error:
+            outcome = "error"
+            error_type = type(error).__name__
+            log.exception("Request %s failed", request_id[:8])
             self.ui_queue.put(("error", request_id, self._friendly_error(error)))
             return
         finally:
             if variant:
+                delete_started = time.monotonic()
                 try:
                     self.ollama_client.delete_context_variant(variant)
                 except Exception:
@@ -2553,6 +2734,17 @@ class LocalChatApp:
                         "Could not remove temporary Ollama model variant %s",
                         variant,
                     )
+                variant_delete_s = time.monotonic() - delete_started
+            if outcome == "ok" and cancel_event.is_set():
+                outcome = "cancelled"
+            self._log_request_end(
+                request_id,
+                stats,
+                outcome,
+                error_type,
+                variant_create_s,
+                variant_delete_s,
+            )
         self.ui_queue.put(("done", request_id, cancel_event.is_set()))
 
     async def _stream_agent_response(
@@ -2591,10 +2783,17 @@ class LocalChatApp:
             response = await agent.chat(
                 self._make_agent_prompt(history, web_results, web_error)
             )
+            stats = getattr(self, "_request_stats", {}).get(request_id)
             async for token in response:
                 if cancel_event.is_set():
                     break
-                self.ui_queue.put(("token", request_id, str(token)))
+                text = str(token)
+                if stats is not None:
+                    if stats["first_token"] is None:
+                        stats["first_token"] = time.monotonic()
+                    stats["chunks"] += 1
+                    stats["quality"].feed(text)
+                self.ui_queue.put(("token", request_id, text))
         if not cancel_event.is_set() and (web_results or web_error):
             if web_results:
                 source_text = "\n\nSources:\n" + "\n".join(
@@ -2947,12 +3146,19 @@ class LocalChatApp:
         picker_width = min(48, max(39, max(map(len, self.models)) + 1))
         self.model_box.configure(values=self.models, width=picker_width)
         if self.model_var.get() not in self.models:
-            self.model_var.set(
-                DEFAULT_MODEL if DEFAULT_MODEL in self.models else self.models[0]
-            )
+            chosen = DEFAULT_MODEL if DEFAULT_MODEL in self.models else self.models[0]
+            if chosen != DEFAULT_MODEL:
+                log.warning(
+                    "Default model %s is not installed; falling back to %s "
+                    "(first alphabetically, not chosen for chat suitability)",
+                    DEFAULT_MODEL,
+                    chosen,
+                )
+            self.model_var.set(chosen)
         self._update_model_info()
 
     def _on_model_selected(self, _event=None):
+        log_event("ui_action", action="select_model", model=self.model_var.get())
         self._context_user_changed_since_model_selection = False
         metadata = self.model_metadata.get(self.model_var.get(), {})
         self._set_context_slider(
@@ -3194,6 +3400,12 @@ class LocalChatApp:
                 f"Speaking with {selected_voice}…",
                 "blue",
             )
+        log_event(
+            "speech_start",
+            online=online,
+            voice=selected_voice if online else "offline",
+            chars=len(text),
+        )
         threading.Thread(
             target=self._voice_response_worker,
             args=(session_id, text, online, voice_id, cancel_event),
@@ -3242,6 +3454,7 @@ class LocalChatApp:
     def _voice_response_worker(
         self, session_id, text, online, voice_id, cancel_event
     ):
+        speech_started = time.monotonic()
         try:
             if online:
                 import edge_tts
@@ -3355,10 +3568,25 @@ class LocalChatApp:
                     raise RuntimeError(
                         stderr.strip() or "Windows could not play this voice."
                     )
+            log_event(
+                "speech_end",
+                online=online,
+                ok=True,
+                cancelled=cancel_event.is_set(),
+                duration_s=time.monotonic() - speech_started,
+            )
             self.ui_queue.put(
                 ("speech_done", session_id, cancel_event.is_set())
             )
         except Exception as error:
+            log.exception("Speech playback failed")
+            log_event(
+                "speech_end",
+                online=online,
+                ok=False,
+                error_type=type(error).__name__,
+                duration_s=time.monotonic() - speech_started,
+            )
             if cancel_event.is_set():
                 self.ui_queue.put(("speech_done", session_id, True))
             else:
@@ -3367,6 +3595,7 @@ class LocalChatApp:
     def _summarize_conversation(self):
         if self.busy or self.summarizing:
             return
+        log_event("ui_action", action="summarize")
         messages = [
             {"role": message["role"], "content": message["content"]}
             for message in self.current_chat.get("messages", [])
@@ -3721,11 +3950,29 @@ class LocalChatApp:
         ).start()
 
     def _load_model_worker(self, model_name, context_tokens):
+        started = time.monotonic()
         try:
             self.ollama_client.load_model(model_name, context_tokens)
         except Exception as error:
+            log.exception("Loading model %s failed", model_name)
+            log_event(
+                "model_load",
+                model=model_name,
+                num_ctx=context_tokens,
+                ok=False,
+                error_type=type(error).__name__,
+                duration_s=time.monotonic() - started,
+            )
             self.ui_queue.put(("model_load_error", str(error)))
         else:
+            log_event(
+                "model_load",
+                model=model_name,
+                num_ctx=context_tokens,
+                ok=True,
+                duration_s=time.monotonic() - started,
+            )
+            self._log_ollama_loaded("model_load")
             self.ui_queue.put(("model_load_done", model_name, context_tokens))
 
     def _finish_model_load(self, status, color):
@@ -3783,15 +4030,34 @@ class LocalChatApp:
         self.ui_queue.put(("models", [], "Ollama did not start in time"))
 
     def _refresh_models_worker(self):
+        started = time.monotonic()
         try:
             models = self.ollama_client.list_models()
             self.ui_queue.put(("models", models, None))
         except (OSError, urllib.error.URLError, json.JSONDecodeError) as error:
+            log_event(
+                "models_refresh",
+                ok=False,
+                error_type=type(error).__name__,
+                duration_s=time.monotonic() - started,
+            )
             self.ui_queue.put(("models", [], str(error)))
+        else:
+            log_event(
+                "models_refresh",
+                ok=True,
+                count=len(models),
+                duration_s=time.monotonic() - started,
+            )
 
     def _pick_workspace(self):
         chosen = filedialog.askdirectory(initialdir=self.workspace, parent=self.root)
         if chosen:
+            log_event(
+                "ui_action",
+                action="change_workspace",
+                is_app_dir=self._workspace_is_app_dir(chosen),
+            )
             self.workspace = chosen
             self.workspace_label.configure(text=Path(chosen).name or chosen)
 
@@ -3814,6 +4080,11 @@ class LocalChatApp:
             )
             return
         self.pending_attachment = chosen
+        log_event(
+            "ui_action",
+            action="attach_file",
+            suffix=Path(chosen).suffix.lower(),
+        )
         self._update_attachment_label()
 
     def _remove_attachment(self):
@@ -4002,6 +4273,11 @@ class LocalChatApp:
         )
 
     def _on_close(self):
+        stop_observability = getattr(self, "_stop_observability", None)
+        if stop_observability is not None:
+            stop_observability.set()
+            log_event("app_exit", uptime_s=app_logging.uptime_s(), busy=self.busy)
+            log.info("App closing")
         if self.cancel_event:
             self.cancel_event.set()
         if self.speech_busy:
@@ -4021,7 +4297,9 @@ class LocalChatApp:
 
 
 if __name__ == "__main__":
+    app_logging.configure_logging(APP_VERSION)
     _set_windows_app_user_model_id()
     root = tk.Tk()
+    root.report_callback_exception = app_logging.log_tk_callback_exception
     LocalChatApp(root)
     root.mainloop()

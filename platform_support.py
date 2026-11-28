@@ -52,6 +52,98 @@ def app_data_dir() -> Path:
     return base / APP_DIR_NAME
 
 
+def log_dir() -> Path:
+    """Return the folder for log files (``~/Library/Logs`` on macOS)."""
+    if IS_MACOS:
+        return Path.home() / "Library" / "Logs" / APP_DIR_NAME
+    return app_data_dir() / "logs"
+
+
+def current_rss_bytes() -> int | None:
+    """Return this process's resident memory in bytes, or ``None`` if unknown."""
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class ProcessMemoryCounters(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            counters = ProcessMemoryCounters()
+            counters.cb = ctypes.sizeof(counters)
+            handle = ctypes.windll.kernel32.GetCurrentProcess()
+            if ctypes.windll.psapi.GetProcessMemoryInfo(
+                handle, ctypes.byref(counters), counters.cb
+            ):
+                return int(counters.WorkingSetSize)
+        except (AttributeError, OSError):
+            pass
+        return None
+    try:
+        output = subprocess.run(
+            ["ps", "-o", "rss=", "-p", str(os.getpid())],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=True,
+        ).stdout.strip()
+        return int(output) * 1024
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def system_memory_snapshot() -> dict:
+    """Return ``{"total", "available"}`` in bytes; values are ``None`` if unknown."""
+    if IS_MACOS:
+        return macos_memory_status()
+    if IS_WINDOWS:
+        try:
+            import ctypes
+
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = MemoryStatus()
+            status.dwLength = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return {
+                    "total": int(status.ullTotalPhys),
+                    "available": int(status.ullAvailPhys),
+                }
+        except (AttributeError, OSError):
+            pass
+        return {"total": None, "available": None}
+    try:
+        page = os.sysconf("SC_PAGE_SIZE")
+        return {
+            "total": int(os.sysconf("SC_PHYS_PAGES") * page),
+            "available": int(os.sysconf("SC_AVPHYS_PAGES") * page),
+        }
+    except (AttributeError, OSError, ValueError):
+        return {"total": None, "available": None}
+
+
 def find_ollama_executable() -> str | None:
     """Locate the Ollama CLI on PATH or in its usual install locations."""
     executable = shutil.which("ollama")

@@ -14,6 +14,7 @@ A desktop chat app for running an AI agent against a local Ollama server. It use
 - [macOS user guide](#macos-user-guide)
 - [macOS troubleshooting](#macos-troubleshooting)
 - [Using the app](#using-the-app)
+- [Logging and monitoring](#logging-and-monitoring)
 - [Chat history](#chat-history)
 
 ![Local AI Chat showing the main chat window](assets/app_screenshot.png)
@@ -186,6 +187,46 @@ Choose an installed offline voice (Windows voices, or macOS `say` voices) to kee
 
 Use **Summary** to ask the selected local model for a compact Markdown handoff and save it alongside an HTML reading copy. Markdown is the recommended file to feed back to an AI model because it uses less formatting markup and fewer tokens.
 
+## Logging and monitoring
+
+The app records what it does so problems and slowdowns can be diagnosed. Everything stays on your device. Prompts, replies, file contents and file paths are never written; events hold only counts, lengths, durations, model names and error types.
+
+| File | Contents |
+|---|---|
+| `app.log` | Human-readable log with tracebacks. Rotates at 5 MB, 5 files kept. |
+| `events.jsonl` | One JSON event per line for usage and performance. Rotates the same way. |
+| `crash.log` | Python fatal-error traces from all threads. |
+| `stderr.log` | Console output when started from `Local AI Chat.command` (macOS). |
+
+Location: `~/Library/Logs/LocalAIChat/` on macOS, `%LOCALAPPDATA%\LocalAIChat\logs\` on Windows.
+
+```bash
+tail -f ~/Library/Logs/LocalAIChat/app.log     # follow the log live (macOS)
+python log_report.py                           # summary of the last 24 hours
+python log_report.py --since 7d                # 30m, 12h, 7d or all
+python log_report.py --json                    # machine-readable output
+```
+
+What is recorded:
+
+- **Requests:** model, `num_ctx`, history size, time to create the context variant, time to first token, total time, characters per second, outcome (`ok`, `cancelled`, `error`) and error type.
+- **Reply quality signals:** whether the reply leaked the agent's system prompt, whether it was runaway or repetitive, and whether the agent's workspace was the app's own folder.
+- **Ollama:** every API call with duration and failures, which models are resident in memory, and the share running on the GPU.
+- **Performance:** a one-minute heartbeat with app memory, free system memory and the worst UI freeze, plus a `ui_stall` event whenever the interface freezes for more than half a second.
+- **Usage:** model changes, new chats, web-search toggles, attachments by file type, summaries, speech playback and model loads.
+- **Failures:** unhandled exceptions in any thread, Tk callback errors and history save errors.
+
+Settings (environment variables):
+
+| Variable | Effect |
+|---|---|
+| `LOCAL_AI_CHAT_LOG_LEVEL` | `DEBUG`, `INFO` (default), `WARNING` or `ERROR` |
+| `LOCAL_AI_CHAT_LOG_CONSOLE=1` | Also print the log to the terminal |
+| `LOCAL_AI_CHAT_LOG_DIR` | Write logs somewhere else |
+| `LOCAL_AI_CHAT_TELEMETRY=0` | Stop writing `events.jsonl` |
+
+To report a problem, run `python log_report.py --since 1h` and attach the output plus the end of `app.log`; both exclude your conversations.
+
 ## Chat history
 
 Chats are saved under `%LOCALAPPDATA%\LocalAIChat\chats.json` on Windows and `~/Library/Application Support/LocalAIChat/chats.json` on macOS. They stay on this device and can be reopened from the Recents list. Use the × on a recent chat to delete it after confirmation.
@@ -201,6 +242,8 @@ The Ollama HTTP client and chat-history store are separate from the desktop UI a
 - `local_chat.py` — command-line agent
 - `run_local_agent.py` — small agent example
 - `requirements.txt` — Python dependencies
+- `app_logging.py` — log files, structured events, crash capture and reply-quality signals
+- `log_report.py` — usage and performance summary from `events.jsonl`
 - `platform_support.py` — Windows/macOS differences: data folder, Ollama lookup, sounds, voices, memory, fonts
 - `flat_button.py` — themed button used on macOS, where `tk.Button` ignores custom colours
 - `setup_mac.sh`, `run_mac.sh`, `Local AI Chat.command` — macOS setup and launchers
